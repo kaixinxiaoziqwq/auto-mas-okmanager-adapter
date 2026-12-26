@@ -1,5 +1,7 @@
 """OK 脚本管家桥接插件的配置模型（只读整队列模式）。"""
 
+from typing import Annotated
+
 from pydantic import Field
 
 from auto_mas_core import (
@@ -10,13 +12,18 @@ from auto_mas_core import (
     UserEntry,
     collection,
 )
+from auto_mas_core.host.config import legacy
 from auto_mas_core.host.models_config_queue import Webhook
 
 
 class OkManagerUserEntry(UserEntry):
     """一个 MAS 账号对应 OK-Manager 原生队列的一次完整运行。"""
 
-    Notify_CustomWebhooks: ConfigCollection[Webhook] = collection(Webhook)
+    # 通知投递层按 UserEntry.custom_webhooks 读取账号自定义 Webhook；旧 0.1.2 误存到
+    # 大写 Notify_CustomWebhooks，这里用 legacy 映射继续接管旧数据，保存统一落到新字段。
+    custom_webhooks: Annotated[
+        ConfigCollection[Webhook], legacy(group="", name="Notify_CustomWebhooks")
+    ] = collection(Webhook)
 
 
 class OkManagerScriptEntry(ScriptEntry):

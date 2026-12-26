@@ -1,0 +1,5 @@
+# 打包元数据由构建后端临时生成；不要把 src/*.egg-info 作为顶层包带进 sdist，否则宿主 BASE-S02 合规检查会判定顶层包不唯一。
+prune src/*.egg-info
+prune src/*.__pycache__
+global-exclude *.py[cod]
+global-exclude __pycache__/*

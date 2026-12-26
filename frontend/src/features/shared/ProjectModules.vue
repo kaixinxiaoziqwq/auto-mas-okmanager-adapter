@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { AppstoreOutlined, SettingOutlined } from '@ant-design/icons-vue'
 import { SectionCard } from '@auto-mas/ui'
 import { usePanel, type PluginPanelContext } from '@auto-mas/host'
+import { DEFAULT_DROPDOWN_LIST_HEIGHT, resolvePluginPopupContainer } from '@auto-mas/controls'
 import type { EmulatorTarget, ProjectModule, ProjectTask } from '../../shared/projectTypes'
 import { translatePanelLabel } from '../../shared/panelLabels'
 
@@ -11,6 +12,8 @@ const props = defineProps<{
   modules: ProjectModule[]
   disabled: boolean
   running?: boolean
+  expectedRoot?: string
+  customProjects?: string[]
 }>()
 const emit = defineEmits<{ (event: 'changed'): void }>()
 
@@ -30,6 +33,7 @@ const scriptId = computed(() => String(panel.target.scriptId ?? ''))
 const savingId = ref('')
 const reordering = ref(false)
 const enabledCount = computed(() => props.modules.filter(module => module.queued).length)
+const modalLocked = computed(() => props.disabled || Boolean(editing.value && savingId.value === editing.value.id))
 const modalOpen = ref(false)
 const editing = ref<ProjectModule | null>(null)
 const editSession = ref<'childSession' | 'mainDesktop'>('childSession')
@@ -56,7 +60,12 @@ async function postControl(payload: Record<string, unknown>): Promise<{ ok: bool
   const result = await panel.request<{ ok: boolean; message?: string; detail?: string }>(
     'POST',
     '/control',
-    { scriptId: scriptId.value, locale: String(panel.locale.value || 'zh-CN'), ...payload }
+    {
+      scriptId: scriptId.value,
+      locale: String(panel.locale.value || 'zh-CN'),
+      expectedRoot: props.expectedRoot ?? '',
+      ...payload,
+    }
   )
   if (!result.ok || !result.data || result.data.ok !== true) {
     throw new Error(result.data?.message || result.data?.detail || t('projectSaveFailed'))
@@ -82,6 +91,8 @@ async function requestSave(
     return true
   } catch (cause) {
     panel.notify('error', cause instanceof Error ? cause.message : String(cause))
+    // 保存可能因 OK 管家/宿主任务刚开始运行而被拒绝；立即静默刷新状态，让锁定态和表格同步。
+    emit('changed')
     return false
   } finally {
     savingId.value = ''
@@ -123,26 +134,10 @@ function taskAriaLabel(module: ProjectModule, task: ProjectTask): string {
     : t('taskSwitchAria', { task: task.label })
 }
 
-async function selectTask(module: ProjectModule, task: ProjectTask) {
-  if (props.disabled || editSelectedTask.value === task.class_name || savingId.value) return
-  const previous = editSelectedTask.value
-  const isInstance = module.task_option_kind === 'instances'
+function selectTask(module: ProjectModule, task: ProjectTask) {
+  // 齿轮弹窗内的任务/实例切换只改本地草稿，点「保存设置」时与其他项一起提交；点取消即可完整回滚。
+  if (props.disabled || editSelectedTask.value === task.class_name || savingId.value === module.id) return
   editSelectedTask.value = task.class_name
-  const ok = await requestSave(
-    module,
-    { selected_task: task.class_name },
-    isInstance ? 'instanceSelected' : 'taskSelected',
-    { task: task.label }
-  )
-  if (ok && editing.value) {
-    editing.value = {
-      ...editing.value,
-      selected_task: task.class_name,
-      task_label: task.label,
-      queue_task: editing.value.queued ? task.class_name : editing.value.queue_task,
-    }
-  }
-  if (!ok) editSelectedTask.value = previous
 }
 
 function isEmulatorSelected(key: string): boolean {
@@ -195,18 +190,27 @@ function emulatorStatusText(status: string): string {
 
 async function saveSettings() {
   const module = editing.value
-  if (!module) return
-  const raw = Number(editTimeout.value)
-  if (!Number.isFinite(raw)) {
+  if (!module || props.disabled || savingId.value === module.id) return
+  const rawInput: unknown = editTimeout.value
+  if (
+    rawInput === null ||
+    rawInput === undefined ||
+    rawInput === '' ||
+    typeof rawInput === 'boolean' ||
+    !Number.isFinite(Number(rawInput))
+  ) {
     panel.notify('error', t('projectTimeoutInvalid'))
     return
   }
-  const timeout = Math.min(1440, Math.max(0, Math.round(raw)))
+  const timeout = Math.min(1440, Math.max(0, Math.round(Number(rawInput))))
   editTimeout.value = timeout
   const changes: Record<string, unknown> = {
     session_mode: editSession.value,
     queue_timeout_minutes: timeout,
     auto_update_before_queue: editAutoUpdate.value,
+  }
+  if (editSelectedTask.value !== module.selected_task) {
+    changes.selected_task = editSelectedTask.value
   }
   if (module.supports_emulator) {
     changes.desktop_target_enabled = editDesktopTarget.value
@@ -285,6 +289,7 @@ async function onDrop(module: ProjectModule) {
     emit('changed')
   } catch (cause) {
     panel.notify('error', cause instanceof Error ? cause.message : String(cause))
+    emit('changed')
   } finally {
     reordering.value = false
   }
@@ -312,6 +317,12 @@ async function onDrop(module: ProjectModule) {
       :message="t('managedScriptsLocked')"
     />
     <a-alert v-if="!modules.length" type="info" show-icon :message="t('managedScriptsEmpty')" />
+    <a-alert
+      v-if="customProjects?.length"
+      type="info"
+      show-icon
+      :message="t('customProjectsReadonly', { projects: customProjects.join('、') })"
+    />
 
     <div v-if="modules.length" class="okm-cap-grid-wrap">
       <div class="okm-cap-grid">
@@ -391,7 +402,11 @@ async function onDrop(module: ProjectModule) {
       :title="editing ? t('scriptSettingsTitle', { name: editing.name }) : ''"
       :ok-text="t('scriptSettingsSave')"
       :cancel-text="t('cancel')"
+      :ok-button-props="{ disabled: modalLocked }"
+      :cancel-button-props="{ disabled: Boolean(editing && savingId === editing.id) }"
       :confirm-loading="Boolean(editing && savingId === editing.id)"
+      :mask-closable="!savingId"
+      :keyboard="!savingId"
       :destroy-on-close="true"
       @ok="saveSettings"
     >
@@ -412,7 +427,7 @@ async function onDrop(module: ProjectModule) {
                 :class="{ 'is-on': isTaskSelected(task) }"
                 :aria-pressed="isTaskSelected(task)"
                 :aria-label="taskAriaLabel(editing, task)"
-                :disabled="disabled || savingId === editing.id"
+                :disabled="modalLocked"
                 @click="selectTask(editing, task)"
               >
                 <span class="okm-cap-dot"></span>
@@ -437,7 +452,7 @@ async function onDrop(module: ProjectModule) {
               <div v-if="editing.supports_desktop" class="okm-target-row">
                 <a-checkbox
                   :checked="editDesktopTarget"
-                  :disabled="savingId === editing.id"
+                  :disabled="modalLocked"
                   @change="(event: any) => toggleDesktopTarget(editing!, Boolean(event?.target?.checked))"
                 >
                   {{ desktopTargetLabel(editing) }}
@@ -449,7 +464,7 @@ async function onDrop(module: ProjectModule) {
                 <div v-for="target in editing.emulator_targets" :key="target.key" class="okm-target-row">
                   <a-checkbox
                     :checked="isEmulatorSelected(target.key)"
-                    :disabled="savingId === editing.id"
+                    :disabled="modalLocked"
                     @change="(event: any) => toggleEmulatorTarget(editing!, target, Boolean(event?.target?.checked))"
                   >
                     {{ target.label }}
@@ -480,7 +495,9 @@ async function onDrop(module: ProjectModule) {
                 v-model:value="editSession"
                 :options="sessionOptions(editing)"
                 style="width: 100%"
-                :disabled="savingId === editing.id"
+                :list-height="DEFAULT_DROPDOWN_LIST_HEIGHT"
+                :get-popup-container="resolvePluginPopupContainer"
+                :disabled="modalLocked"
               />
             </a-form-item>
           </a-col>
@@ -494,14 +511,14 @@ async function onDrop(module: ProjectModule) {
                 :precision="0"
                 :addon-after="t('minutes')"
                 style="width: 100%"
-                :disabled="savingId === editing.id"
+                :disabled="modalLocked"
               />
             </a-form-item>
           </a-col>
         </a-row>
         <a-form-item v-if="editing.can_download" :label="t('autoUpdateLabel')">
           <div class="okm-project-switch-row">
-            <a-switch v-model:checked="editAutoUpdate" :disabled="savingId === editing.id" />
+            <a-switch v-model:checked="editAutoUpdate" :disabled="modalLocked" />
             <span class="okm-control-hint">{{ t('autoUpdateHint') }}</span>
           </div>
         </a-form-item>

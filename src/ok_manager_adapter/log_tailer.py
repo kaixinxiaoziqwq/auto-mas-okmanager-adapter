@@ -68,14 +68,13 @@ class NativeLogTailer:
         return lines
 
     def flush(self) -> list[str]:
-        """任务结束时把没有换行结尾的残留行也输出。"""
+        """任务结束时把最后一次轮询之后新增的内容和没有换行结尾的残留行一起输出。"""
 
-        lines: list[str] = []
+        # 必须先读新增字节：先 pop 旧缓冲会把跨轮询的半行拆成两条，也会丢掉最后一段未换行尾行。
+        lines = self.read_new()
         for path in sorted(self._buffers):
             raw = self._buffers.pop(path)
             text = raw.decode("utf-8", errors="replace").rstrip("\r")
             if text.strip():
                 lines.append(f"[OK管家/{path.stem}] {text}")
-        # 也读取本次新增但以其他方式未消费的完整内容
-        lines.extend(self.read_new())
         return lines

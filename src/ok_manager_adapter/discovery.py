@@ -7,7 +7,9 @@ history.json 为准。
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,6 +17,27 @@ from typing import Any
 
 class DiscoveryError(ValueError):
     """OK-Manager 安装或状态文件无法读取。"""
+
+
+# 同一 OK 管家目录的冷启动/写配置必须串行；键用规范化后的绝对路径，避免大小写/相对路径绕过。
+_MANAGER_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def manager_lock(root: Path) -> asyncio.Lock:
+    """返回按 ``manager.root.resolve()`` 共享的目录级互斥锁。"""
+
+    key = os.path.normcase(str(root.resolve()))
+    lock = _MANAGER_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _MANAGER_LOCKS[key] = lock
+    return lock
+
+
+def any_manager_busy() -> bool:
+    """是否有账号任务或配置写回正持有某个 OK 管家目录锁。"""
+
+    return any(lock.locked() for lock in _MANAGER_LOCKS.values())
 
 
 @dataclass(frozen=True)
@@ -37,6 +60,7 @@ class OkManagerProject:
     queued: bool
     local_directory: str
     launch: str
+    is_custom: bool = False
 
 
 def _read_json(path: Path) -> Any:
@@ -61,13 +85,22 @@ def read_state(root: Path) -> dict[str, Any]:
 
 def manager_executable(root: Path, exe_name: str = "") -> Path:
     name = (exe_name or "").strip() or "ScriptManager.App.exe"
-    candidate = Path(name)
-    if not candidate.is_absolute():
-        candidate = root / candidate
+    try:
+        root_resolved = root.resolve()
+    except OSError as error:
+        raise DiscoveryError(f"无法解析 OK 管家目录：{root}（{error}）") from error
+    relative = Path(name)
+    # 只允许选择 OK 管家根目录内部的主程序：绝对路径、盘符相对路径和 .. 都拒绝，
+    # 软链接也必须在解析后仍位于根目录内，防止 /status 被用来探测或执行目录外程序。
+    if relative.is_absolute() or relative.drive or ".." in relative.parts:
+        raise DiscoveryError("OK 管家主程序必须位于所选目录内部，不能使用绝对路径或 .. 越界")
+    candidate = root_resolved / relative
     try:
         candidate = candidate.resolve()
     except OSError as error:
         raise DiscoveryError(f"无法解析 OK 管家主程序路径：{candidate}（{error}）") from error
+    if not candidate.is_relative_to(root_resolved):
+        raise DiscoveryError("OK 管家主程序必须位于所选目录内部，不能指向目录外的可执行文件")
     if not candidate.is_file():
         raise DiscoveryError(
             f"找不到 OK 管家主程序：{candidate}；请确认目录与主程序文件名（当前版本通常是 ScriptManager.App.exe）"
@@ -194,6 +227,7 @@ def discover_projects(root: Path, state: dict[str, Any] | None = None) -> list[O
                     or project_id in queued_ids,
                     local_directory=str(item.get("LocalDirectory") or item.get("directory") or ""),
                     launch=str(item.get("Executable") or item.get("executable") or ""),
+                    is_custom=True,
                 )
             )
     return projects

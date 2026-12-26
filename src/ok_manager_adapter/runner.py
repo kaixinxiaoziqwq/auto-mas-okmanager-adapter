@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from auto_mas_core.host.utils_common_process_runner import ProcessCleanupUnconfirmed
 
 from .discovery import ManagerPaths
 from .monitor import (
@@ -63,14 +64,52 @@ def _exit_detail(result: Any, last_parse_error: Exception | None) -> str:
 
 
 async def _cancel_process_task(task: asyncio.Task[Any]) -> None:
-    if task.done():
-        if not task.cancelled():
-            with suppress(Exception):
-                task.exception()
-        return
-    task.cancel()
-    with suppress(asyncio.CancelledError, Exception):
-        await task
+    """取消并等待宿主进程树回收完成；二次取消只延迟重抛，杀树失败必须让调用方看见。"""
+
+    current = asyncio.current_task()
+    baseline_cancel = current.cancelling() if current is not None else 0
+    if not task.done():
+        task.cancel()
+    raised: BaseException | None = None
+    second_cancel = False
+    # ProcessRunner 的取消路径最长会等待约 8 秒回收进程树；外层再次取消时 shield 会立刻抛
+    # CancelledError，但内部 task 仍在清理，所以循环继续等它真正结束后再决定如何传播。
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if current is not None and current.cancelling() > baseline_cancel:
+                second_cancel = True
+            if task.done():
+                break
+        except BaseException as error:
+            raised = error
+            break
+    if raised is None and task.done():
+        try:
+            task.result()
+        except asyncio.CancelledError as error:
+            raised = error
+        except BaseException as error:
+            raised = error
+    if raised is not None:
+        cleanup_error = (
+            raised
+            if isinstance(raised, ProcessCleanupUnconfirmed)
+            else raised.__cause__
+        )
+        if isinstance(cleanup_error, ProcessCleanupUnconfirmed):
+            if second_cancel:
+                raise asyncio.CancelledError(
+                    "OK 管家进程树尚未确认清理完成，清理等待又被再次取消"
+                ) from cleanup_error
+            raise cleanup_error
+        if not isinstance(raised, asyncio.CancelledError):
+            if second_cancel:
+                raise asyncio.CancelledError("清理 OK 管家进程时任务再次被取消") from raised
+            raise raised
+    if second_cancel:
+        raise asyncio.CancelledError
 
 
 async def run_queue(
@@ -103,6 +142,7 @@ async def run_queue(
     task: asyncio.Task[Any] | None = None
     grace_deadline: float | None = None
     last_parse_error: Exception | None = None
+    cleanup_attempted = False
 
     async def start() -> asyncio.Task[Any]:
         return asyncio.create_task(
@@ -132,7 +172,14 @@ async def run_queue(
                     raise OkManagerRunError(f"无法识别 OK 管家队列结果：{format_entry(entry)}")
                 # 给 OK-Manager 一点自行落盘/退出时间；未退出则取消并按进程树清理。
                 if not task.done():
-                    await asyncio.wait({task}, timeout=max(0.0, min(exit_grace_seconds, 2.0)))
+                    await asyncio.wait(
+                        {task},
+                        timeout=max(
+                            0.0,
+                            min(exit_grace_seconds, float(process_exit_grace_seconds)),
+                        ),
+                    )
+                cleanup_attempted = True
                 await _cancel_process_task(task)
                 return QueueRunResult(entry.outcome, format_entry(entry), entry)
 
@@ -157,7 +204,11 @@ async def run_queue(
                     except (HistoryFormatError, OSError) as error:
                         last_parse_error = error
                         entry = None
-                    if entry is not None and entry.outcome != "unknown":
+                    if entry is not None:
+                        if entry.outcome == "unknown":
+                            raise OkManagerRunError(
+                                f"无法识别 OK 管家队列结果：{format_entry(entry)}"
+                            )
                         return QueueRunResult(entry.outcome, format_entry(entry), entry)
                     raise OkManagerRunError(_exit_detail(result, last_parse_error))
 
@@ -171,5 +222,6 @@ async def run_queue(
                 wait_for = min(wait_for, max(0.01, grace_deadline - now))
             await sleep(max(0.01, wait_for))
     finally:
-        if task is not None:
+        # 只有仍存活的进程才需要取消回收；已正常退出/异常结束的 task 已在主流程处理过。
+        if task is not None and not cleanup_attempted and not task.done():
             await _cancel_process_task(task)
