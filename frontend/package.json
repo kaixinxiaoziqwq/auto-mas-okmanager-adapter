@@ -1,0 +1,20 @@
+{
+  "name": "ok-manager-adapter-panels",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "vue-tsc --noEmit"
+  },
+  "dependencies": {
+    "vue": "^3.5.17"
+  },
+  "devDependencies": {
+    "@ant-design/icons-vue": "^7.0.1",
+    "@vitejs/plugin-vue": "^6.0.1",
+    "ant-design-vue": "4.x",
+    "typescript": "^5.9.2",
+    "vite": "^8.0.0",
+    "vue-tsc": "^3.2.0"
+  }
+}

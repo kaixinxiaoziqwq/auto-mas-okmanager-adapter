@@ -1,0 +1,175 @@
+"""独占冷启动 OK-Manager 整条队列，并以 history.json 新条目作为主完成判据。"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .discovery import ManagerPaths
+from .monitor import (
+    HistoryFormatError,
+    HistorySnapshot,
+    RunHistoryEntry,
+    find_new_queue_entry,
+    format_entry,
+    read_history,
+)
+
+ProcessRunnerFunc = Callable[..., Awaitable[Any]]
+SleepFunc = Callable[[float], Awaitable[Any]]
+
+
+class OkManagerRunError(RuntimeError):
+    """OK-Manager 队列无法确认结果。"""
+
+
+class OkManagerTimeoutError(OkManagerRunError):
+    """等待 OK-Manager 队列超时。"""
+
+
+@dataclass(frozen=True)
+class QueueRunResult:
+    outcome: str
+    message: str
+    entry: RunHistoryEntry
+
+
+async def _default_process_runner(program: str, *args: str, **kwargs: Any) -> Any:
+    from auto_mas_core.utils import ProcessRunner
+
+    return await ProcessRunner.run_process(program, *args, **kwargs)
+
+
+def _tail_text(*parts: Any, limit: int = 500) -> str:
+    text = " ".join(str(part) for part in parts if part)
+    text = " ".join(text.split())
+    return text if len(text) <= limit else "…" + text[-limit:]
+
+
+def _exit_detail(result: Any, last_parse_error: Exception | None) -> str:
+    code = getattr(result, "returncode", "未知")
+    detail = f"OK 管家进程已退出（退出码 {code}），但没有出现本轮新的整条队列运行记录；请确认队列中有可执行项目且 OK 管家没有卡在启动/更新阶段"
+    if last_parse_error is not None:
+        detail += f"；最后一次读取 history.json 失败：{last_parse_error}"
+    output = _tail_text(getattr(result, "stdout", ""), getattr(result, "stderr", ""))
+    if output:
+        detail += f"；进程输出末尾：{output}"
+    return detail
+
+
+async def _cancel_process_task(task: asyncio.Task[Any]) -> None:
+    if task.done():
+        if not task.cancelled():
+            with suppress(Exception):
+                task.exception()
+        return
+    task.cancel()
+    with suppress(asyncio.CancelledError, Exception):
+        await task
+
+
+async def run_queue(
+    manager: ManagerPaths,
+    *,
+    timeout_seconds: float,
+    poll_interval_seconds: float = 2.0,
+    exit_grace_seconds: float = 5.0,
+    launch_time: datetime | None = None,
+    baseline: HistorySnapshot | None = None,
+    process_runner: ProcessRunnerFunc | None = None,
+    sleep: SleepFunc = asyncio.sleep,
+    process_exit_grace_seconds: float = 2.0,
+) -> QueueRunResult:
+    """冷启动 ``<exe> --run-queue`` 并等待新 RunHistoryEntry。
+
+    - 超时、取消或结果落地后的残留进程都通过 ProcessRunner 的
+      ``kill_tree_on_cancel=True`` 回收；调用方必须保证启动前 OK-Manager 未运行。
+    - ``history.json`` 可能正在被原子替换/半写入；解析错误只记下并下轮重试。
+    - 绝不把子进程退出码 0 当作队列完成：只认本轮新增的 IsQueueRun 条目。
+    """
+
+    started = launch_time or datetime.now(timezone.utc)
+    before = baseline if baseline is not None else read_history(manager.history_path)
+    runner = process_runner or _default_process_runner
+    loop = asyncio.get_running_loop()
+    timeout_seconds = float(timeout_seconds)
+    interval = max(0.05, float(poll_interval_seconds))
+    deadline = loop.time() + timeout_seconds
+    task: asyncio.Task[Any] | None = None
+    grace_deadline: float | None = None
+    last_parse_error: Exception | None = None
+
+    async def start() -> asyncio.Task[Any]:
+        return asyncio.create_task(
+            runner(
+                str(manager.executable),
+                "--run-queue",
+                cwd=manager.root,
+                timeout=timeout_seconds + exit_grace_seconds + 5.0,
+                if_merge_std=True,
+                kill_tree_on_cancel=True,
+            )
+        )
+
+    try:
+        task = await start()
+        while True:
+            entry: RunHistoryEntry | None = None
+            try:
+                after = read_history(manager.history_path)
+                entry = find_new_queue_entry(before, after, started)
+                last_parse_error = None
+            except (HistoryFormatError, OSError) as error:
+                last_parse_error = error
+
+            if entry is not None:
+                if entry.outcome == "unknown":
+                    raise OkManagerRunError(f"无法识别 OK 管家队列结果：{format_entry(entry)}")
+                # 给 OK-Manager 一点自行落盘/退出时间；未退出则取消并按进程树清理。
+                if not task.done():
+                    await asyncio.wait({task}, timeout=max(0.0, min(exit_grace_seconds, 2.0)))
+                await _cancel_process_task(task)
+                return QueueRunResult(entry.outcome, format_entry(entry), entry)
+
+            if task.done():
+                try:
+                    result = task.result()
+                except asyncio.CancelledError:
+                    raise
+                except TimeoutError as error:
+                    raise OkManagerTimeoutError(
+                        f"OK 管家整条队列超过 {timeout_seconds / 60:g} 分钟未完成"
+                    ) from error
+                except Exception as error:
+                    raise OkManagerRunError(f"启动或等待 OK 管家失败：{error}") from error
+                if grace_deadline is None:
+                    grace_deadline = loop.time() + exit_grace_seconds
+                if loop.time() >= grace_deadline:
+                    # 退出前最后再读一次，覆盖“history 写入后进程才退出”的窄竞态。
+                    try:
+                        after = read_history(manager.history_path)
+                        entry = find_new_queue_entry(before, after, started)
+                    except (HistoryFormatError, OSError) as error:
+                        last_parse_error = error
+                        entry = None
+                    if entry is not None and entry.outcome != "unknown":
+                        return QueueRunResult(entry.outcome, format_entry(entry), entry)
+                    raise OkManagerRunError(_exit_detail(result, last_parse_error))
+
+            now = loop.time()
+            if now >= deadline:
+                raise OkManagerTimeoutError(
+                    f"OK 管家整条队列超过 {timeout_seconds / 60:g} 分钟未完成，已终止本轮启动的进程"
+                )
+            wait_for = min(interval, deadline - now)
+            if grace_deadline is not None:
+                wait_for = min(wait_for, max(0.01, grace_deadline - now))
+            await sleep(max(0.01, wait_for))
+    finally:
+        if task is not None:
+            await _cancel_process_task(task)
