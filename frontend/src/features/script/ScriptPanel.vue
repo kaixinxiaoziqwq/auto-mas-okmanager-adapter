@@ -18,6 +18,7 @@ interface ProbeProject {
   name: string
   installed: boolean
   queued: boolean
+  custom?: boolean
 }
 
 interface ChildSessionGuard {
@@ -212,8 +213,7 @@ onBeforeUnmount(() => {
 
 const customProjects = computed(() =>
   (probe.value?.projects ?? [])
-    .filter(project => project.installed || project.queued)
-    .filter(project => !(probe.value?.modules ?? []).some(module => module.id === project.id))
+    .filter(project => project.custom === true)
     .map(project => project.name)
 )
 

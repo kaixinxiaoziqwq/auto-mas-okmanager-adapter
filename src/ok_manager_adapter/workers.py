@@ -153,11 +153,13 @@ class OkManagerAutoProxyWorker(AutoProxyWorker):
             return
         try:
             content = list(record.info.content)
-            if status and status not in content:
-                content.append(status + "\n")
+            line = status + "\n"
+            # _log 写入的每条正文都自带换行；已有同摘要（无论是否带换行）时不能再次追加。
+            if status and status not in content and line not in content:
+                content.append(line)
             await record.set_state(status=status or record.info.status, content=content)
         except Exception:
-            logger.debug("更新 OK-MAS 账号运行日志状态失败", exc_info=True)
+            logger.debug("更新 OK 管家账号运行日志状态失败", exc_info=True)
 
     def _store_account_summary(self, proxy_status: str, message: str) -> None:
         """任务写作用域内回写账号编辑页的「上次运行结果」与代理摘要；finish 会再次统一确认。"""
@@ -258,7 +260,9 @@ class OkManagerAutoProxyWorker(AutoProxyWorker):
     async def _notify_user(self, title: str, message: str) -> None:
         """按账号页配置的邮件/Server 酱/自定义 Webhook 投递本轮结果。"""
 
-        if self.settings is None:
+        if self.settings is None or not getattr(
+            getattr(self.settings, "notify", None), "enabled", False
+        ):
             return
         try:
             await Notify.send_user(
@@ -325,7 +329,12 @@ class OkManagerAutoProxyWorker(AutoProxyWorker):
         except Exception as error:  # noqa: BLE001 - 历史失败不能掩盖本轮任务结果
             logger.warning(f"OK 管家历史保存失败：{error}")
 
-        if self.settings is not None and status_label not in ("跳过", "已取消"):
+        # 宿主 Notify.send_user 只检查各渠道子开关，不会替调用方判断账号通知总开关 Enabled。
+        if (
+            self.settings is not None
+            and getattr(getattr(self.settings, "notify", None), "enabled", False)
+            and status_label not in ("跳过", "已取消")
+        ):
             title = f"{self.script_info.name or 'OK 管家'} · {user.name}：{status_label}"
             await self._notify_user(title, message)
 
@@ -374,7 +383,11 @@ class OkManagerExpander(UserExpander[OkManagerScriptEntry]):
     async def finish(self) -> None:
         """整托管所有账号收尾后向全局渠道推送一次代理结果报告；失败只告警。"""
 
-        if self.cancelled or self.task_info.info.status == "cancelled":
+        if (
+            self.cancelled
+            or self.task_info.info.status == "cancelled"
+            or getattr(self, "_skipped", None) is not None
+        ):
             return
         users = [
             user
@@ -384,16 +397,19 @@ class OkManagerExpander(UserExpander[OkManagerScriptEntry]):
         if not users:
             return
         rows = [f"{user.name}：{user.info.result}" for user in users]
+        script_name = self.script_info.name or "OK 管家"
+        title = f"{script_name} 代理结果报告"
         report = TaskResultReport(
             start_time=self.started_at.strftime(_TIME_FORMAT),
             end_time=datetime.now().strftime(_TIME_FORMAT),
             completed_count=sum(user.status == "完成" for user in users),
             uncompleted_count=sum(user.status == "异常" for user in users),
             result="\n\n".join(rows),
+            template_fields={"title": title, "script_name": script_name},
         )
         try:
             await Notify.push_proxy_result(
-                title=f"{self.script_info.name or 'OK 管家'} 代理结果报告",
+                title=title,
                 report=report,
                 task_info=self.task_info,
             )

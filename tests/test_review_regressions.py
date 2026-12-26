@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 
@@ -250,6 +251,53 @@ async def test_process_exit_grace_seconds_is_effective(tmp_path: Path) -> None:
     assert result.outcome == "succeeded"
     assert cancelled.is_set()
     assert elapsed < 0.8  # 旧实现硬编码等待 2 秒
+
+
+@pytest.mark.asyncio
+async def test_confirmed_history_survives_ordinary_process_side_exit_error(tmp_path: Path) -> None:
+    manager = _manager(tmp_path)
+
+    async def runner(*args: object, **kwargs: object) -> SimpleNamespace:
+        manager.history_path.write_text(json.dumps([_entry()]), encoding="utf-8")
+        raise TimeoutError("进程侧在写入 history 后自行超时退出")
+
+    result = await run_queue(
+        manager,
+        timeout_seconds=2,
+        poll_interval_seconds=0.02,
+        exit_grace_seconds=0.05,
+        process_exit_grace_seconds=0.01,
+        launch_time=datetime(2026, 12, 25, 2, 0, tzinfo=timezone.utc),
+        process_runner=runner,
+    )
+    assert result.outcome == "succeeded"
+    assert result.entry.entry_id == "new"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "wrapped-in-timeout"])
+async def test_confirmed_history_still_propagates_process_cleanup_unconfirmed(
+    tmp_path: Path, wrapped: bool
+) -> None:
+    manager = _manager(tmp_path)
+
+    async def runner(*args: object, **kwargs: object) -> SimpleNamespace:
+        manager.history_path.write_text(json.dumps([_entry()]), encoding="utf-8")
+        error = ProcessCleanupUnconfirmed("进程树仍未确认停止")
+        if wrapped:
+            raise TimeoutError("清理超时") from error
+        raise error
+
+    with pytest.raises(ProcessCleanupUnconfirmed, match="进程树仍未确认停止"):
+        await run_queue(
+            manager,
+            timeout_seconds=2,
+            poll_interval_seconds=0.02,
+            exit_grace_seconds=0.05,
+            process_exit_grace_seconds=0.01,
+            launch_time=datetime(2026, 12, 25, 2, 0, tzinfo=timezone.utc),
+            process_runner=runner,
+        )
 
 
 @pytest.mark.asyncio
@@ -509,6 +557,44 @@ def test_user_config_exposes_only_unified_custom_webhooks_with_legacy_marker() -
     )
 
 
+OLD_HOOK_ID = "11111111-1111-4111-8111-111111111111"
+NEW_HOOK_ID = "22222222-2222-4222-8222-222222222222"
+
+
+def _webhook_collection(uid: str, name: str) -> dict[str, object]:
+    # ConfigCollection 的真实持久化形状：order 是 {uid,type} 索引，data 以 UUID 为键。
+    return {
+        "order": [{"uid": uid, "type": "Webhook"}],
+        "data": {uid: {"Info": {"Name": name}}},
+    }
+
+
+def test_v012_dual_webhook_payload_migrates_old_items_into_empty_base_collection() -> None:
+    from ok_manager_adapter.config import OkManagerUserEntry
+
+    # 0.1.2 落盘形状：基类默认空 custom_webhooks 与真实旧集合 Notify_CustomWebhooks 同时存在。
+    payload = {
+        "custom_webhooks": {"order": [], "data": {}},
+        "Notify_CustomWebhooks": _webhook_collection(OLD_HOOK_ID, "通知-old-hook"),
+    }
+    entry = OkManagerUserEntry.model_validate(payload)
+    assert [str(key) for key in entry.custom_webhooks.keys()] == [OLD_HOOK_ID]
+    assert entry.custom_webhooks[UUID(OLD_HOOK_ID)].Info.Name == "通知-old-hook"
+    assert "Notify_CustomWebhooks" not in entry.model_dump()
+
+
+def test_nonempty_new_webhooks_still_win_over_legacy_collection() -> None:
+    from ok_manager_adapter.config import OkManagerUserEntry
+
+    payload = {
+        "custom_webhooks": _webhook_collection(NEW_HOOK_ID, "通知-new-hook"),
+        "Notify_CustomWebhooks": _webhook_collection(OLD_HOOK_ID, "通知-old-hook"),
+    }
+    entry = OkManagerUserEntry.model_validate(payload)
+    assert [str(key) for key in entry.custom_webhooks.keys()] == [NEW_HOOK_ID]
+    assert entry.custom_webhooks[UUID(NEW_HOOK_ID)].Info.Name == "通知-new-hook"
+
+
 # ---------- worker：结果写回、通知、同一条日志、取消/异常 ----------
 
 
@@ -605,7 +691,10 @@ def _make_worker(monkeypatch: pytest.MonkeyPatch) -> tuple[workers.OkManagerAuto
     worker.user_info = user
     worker.script_info = SimpleNamespace(name="OK 管家")
     worker.task_info = SimpleNamespace(info=SimpleNamespace(status="running"))
-    worker.settings = SimpleNamespace(info=SimpleNamespace(last_result="", proxy_status=""))
+    worker.settings = SimpleNamespace(
+        info=SimpleNamespace(last_result="", proxy_status=""),
+        notify=SimpleNamespace(enabled=True),
+    )
     return worker, user, worker.settings
 
 
@@ -627,6 +716,9 @@ async def test_worker_success_writes_account_fields_one_log_and_notifies(monkeyp
     assert record.info.status == worker._result_message
     joined = "".join(record.info.content)
     assert "实时第一行" in joined and "项目 1/1 成功" in joined
+    # _log 已写入的摘要带换行，收尾更新同一记录状态时不得再追加第二遍。
+    assert record.info.content.count(worker._result_message + "\n") == 1
+    assert joined.count(worker._result_message) == 1
     assert len(_FakeHistory.records) == 1
     assert _FakeHistory.records[0].status == "success"
     assert len(_FakeNotify.sent) == 1
@@ -634,6 +726,21 @@ async def test_worker_success_writes_account_fields_one_log_and_notifies(monkeyp
     assert config is worker.settings
     assert "完成" in str(payload.title) and "测试账号" in str(payload.title)
     assert "成功" in str(payload.text) and "项目 1/1 成功" in str(payload.text)
+
+
+@pytest.mark.asyncio
+async def test_worker_disabled_account_notify_skips_send_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    worker, user, settings = _make_worker(monkeypatch)
+    settings.notify.enabled = False
+    worker._result_message = "OK 管家整队列：成功"
+    worker._final_status = "完成"
+    worker._proxy_status = "成功"
+    await worker._log(worker._result_message)
+    await worker.finish()
+    assert user.status == "完成"
+    assert settings.info.proxy_status == "成功"
+    assert _FakeNotify.sent == []  # 账号通知总开关关闭时即使子开关原值仍开着也不能发送
+    assert len(_FakeHistory.records) == 1
 
 
 @pytest.mark.asyncio
@@ -661,6 +768,7 @@ async def test_expander_finish_pushes_one_global_proxy_result_report(monkeypatch
     expander = object.__new__(workers.OkManagerExpander)
     expander.started_at = datetime.now(timezone.utc)
     expander.cancelled = False
+    expander._skipped = None
     expander.task_info = SimpleNamespace(info=SimpleNamespace(status="running"))
     expander.script_info = SimpleNamespace(
         name="OK 管家",
@@ -676,6 +784,27 @@ async def test_expander_finish_pushes_one_global_proxy_result_report(monkeypatch
     assert report.uncompleted_count == 1
     assert "账号甲" in report.result and "全部成功" in report.result
     assert "账号乙" in report.result and "坏项目失败" in report.result
+    assert report.template_fields["title"] == "OK 管家 代理结果报告"
+    assert report.template_fields["script_name"] == "OK 管家"
+
+
+@pytest.mark.asyncio
+async def test_expander_skipped_script_does_not_push_empty_global_report(monkeypatch: pytest.MonkeyPatch) -> None:
+    _FakeNotify.pushed = []
+    monkeypatch.setattr(workers, "Notify", _FakeNotify)
+    expander = object.__new__(workers.OkManagerExpander)
+    expander.started_at = datetime.now(timezone.utc)
+    expander.cancelled = False
+    expander._skipped = "OK 管家尚未识别到任何项目"
+    expander.task_info = SimpleNamespace(info=SimpleNamespace(status="skipped"))
+    expander.script_info = SimpleNamespace(
+        name="OK 管家",
+        users={
+            "a": SimpleNamespace(name="账号甲", status="跳过", info=SimpleNamespace(result="未开始运行")),
+        },
+    )
+    await expander.finish()
+    assert _FakeNotify.pushed == []
 
 
 @pytest.mark.asyncio
@@ -690,7 +819,10 @@ async def test_worker_crash_keeps_same_log_and_records_failure(monkeypatch: pyte
     assert "boom" in settings.info.last_result
     assert len(user.logs.values) == 1
     record = next(iter(user.logs.values.values()))
-    assert "开始执行" in "".join(record.info.content)
-    assert "boom" in "".join(record.info.content)
+    crash_log = "".join(record.info.content)
+    assert "开始执行" in crash_log
+    assert "boom" in crash_log
+    assert crash_log.count("boom") == 1  # 异常路径同样不能在 finish 重复追加摘要
+    assert record.info.content.count("boom\n") == 1
     assert _FakeHistory.records[0].status == "error"
     assert len(_FakeNotify.sent) == 1

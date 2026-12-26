@@ -63,8 +63,14 @@ def _exit_detail(result: Any, last_parse_error: Exception | None) -> str:
     return detail
 
 
-async def _cancel_process_task(task: asyncio.Task[Any]) -> None:
-    """取消并等待宿主进程树回收完成；二次取消只延迟重抛，杀树失败必须让调用方看见。"""
+async def _cancel_process_task(
+    task: asyncio.Task[Any], *, ignore_non_cleanup_errors: bool = False
+) -> None:
+    """取消并等待宿主进程树回收完成；二次取消只延迟重抛，杀树失败必须让调用方看见。
+
+    ``ignore_non_cleanup_errors`` 只供已确认有效 history 结果的路径使用：进程侧普通的超时/退出异常
+    不能覆盖已落盘的队列结果；但外层取消与 ProcessCleanupUnconfirmed（含被 TimeoutError 包装的）仍传播。
+    """
 
     current = asyncio.current_task()
     baseline_cancel = current.cancelling() if current is not None else 0
@@ -107,7 +113,8 @@ async def _cancel_process_task(task: asyncio.Task[Any]) -> None:
         if not isinstance(raised, asyncio.CancelledError):
             if second_cancel:
                 raise asyncio.CancelledError("清理 OK 管家进程时任务再次被取消") from raised
-            raise raised
+            if not (ignore_non_cleanup_errors and isinstance(raised, Exception)):
+                raise raised
     if second_cancel:
         raise asyncio.CancelledError
 
@@ -180,7 +187,7 @@ async def run_queue(
                         ),
                     )
                 cleanup_attempted = True
-                await _cancel_process_task(task)
+                await _cancel_process_task(task, ignore_non_cleanup_errors=True)
                 return QueueRunResult(entry.outcome, format_entry(entry), entry)
 
             if task.done():
