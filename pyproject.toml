@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "auto-mas-okmanager-adapter"
-version = "0.1.2"
+version = "0.1.4"
 description = "在 AUTO-MAS 里统一调度 OK 脚本管家的整条队列，管理项目开关、任务/实例与模拟器目标，并记录运行结果"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
