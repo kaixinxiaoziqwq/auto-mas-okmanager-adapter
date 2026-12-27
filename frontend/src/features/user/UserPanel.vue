@@ -5,7 +5,7 @@ import {
   ReloadOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons-vue'
-import { BasicInfoBlock, NotifyBlock, ScriptHooksBlock } from '@auto-mas/blocks'
+import { BasicInfoBlock, NotifyBlock } from '@auto-mas/blocks'
 import { SectionCard } from '@auto-mas/ui'
 import { usePanel, type PluginPanelContext } from '@auto-mas/host'
 import { createOperationFeedback } from '../../shared/operationFeedback'
@@ -18,17 +18,7 @@ interface ProbeProject {
   name: string
   installed: boolean
   queued: boolean
-}
-
-interface QuickStatus {
-  running: boolean
-  state: string
-  run_id?: string
-  started_at?: string
-  finished_at?: string | null
-  outcome?: string | null
-  message?: string
-  log_tail?: string[]
+  custom?: boolean
 }
 
 interface ChildSessionGuard {
@@ -48,7 +38,6 @@ interface ProbeResult {
   projects?: ProbeProject[]
   modules?: ProjectModule[]
   child_session?: ChildSessionGuard
-  quick?: QuickStatus
 }
 
 const props = defineProps<{ panel: PluginPanelContext }>()
@@ -56,8 +45,8 @@ const panel = usePanel(props.panel)
 const t = (key: string, params?: Record<string, string | number>) =>
   translatePanelLabel(panel, key, params)
 const feedback = createOperationFeedback(panel.notify)
-const { working, error, report } = feedback
-const disabled = computed(() => panel.locked.value || panel.busy.value || working.value)
+const { error } = feedback
+const disabled = computed(() => panel.locked.value || panel.busy.value)
 const config = panel.values as unknown as { value: Record<string, any> }
 const scriptId = computed(() => String(panel.target.scriptId ?? ''))
 const locale = computed(() => String(panel.locale.value || 'zh-CN'))
@@ -124,75 +113,28 @@ const probeDetail = computed(() => {
   return `${t('resolvedDir')}${current.root ?? ''}`
 })
 const lastResult = computed(() => String(config.value.info?.last_result || '').trim() || t('noLastResult'))
-const quick = computed<QuickStatus | null>(() => (probe.value?.ok ? probe.value.quick ?? null : null))
-const quickRunning = computed(() => Boolean(quick.value?.running))
-const quickBusy = ref(false)
-const quickMessage = computed(() => {
-  const current = quick.value
-  if (!current || current.state === 'idle') return ''
-  return current.message || t(current.running ? 'quickRunning' : 'quickIdle')
-})
-const quickAlertType = computed<'info' | 'success' | 'warning' | 'error'>(() => {
-  const current = quick.value
-  if (!current) return 'info'
-  if (current.running) return 'info'
-  if (current.state === 'succeeded') return 'success'
-  if (current.state === 'cancelled') return 'warning'
-  return 'error'
-})
-const quickDescription = computed(() => {
-  const current = quick.value
-  if (!current || current.state === 'idle') return ''
-  const parts: string[] = []
-  if (current.run_id) parts.push(t('quickRunId', { id: current.run_id }))
-  if (current.started_at) parts.push(t('quickStartedAt', { time: current.started_at }))
-  return parts.join(' · ')
-})
+// 账号页同样按后端 running=true 低频轮询：外部 OK 管家退出或 MAS 本轮结束后自动刷新解锁。
+const externalRunning = computed(() => Boolean(probe.value?.ok && probe.value.running))
+const externalHint = computed(() => (externalRunning.value ? t('runningPollHint') : ''))
 let pollTimer: number | undefined
 function syncPolling() {
-  if (quickRunning.value) {
-    if (!pollTimer) pollTimer = window.setInterval(() => void refreshProbe(true), 1500)
+  if (externalRunning.value) {
+    if (!pollTimer) pollTimer = window.setInterval(() => void refreshProbe(true), 3000)
   } else if (pollTimer) {
     window.clearInterval(pollTimer)
     pollTimer = undefined
   }
 }
-watch(quickRunning, syncPolling)
+watch(externalRunning, syncPolling, { immediate: true })
 onBeforeUnmount(() => {
   if (pollTimer) window.clearInterval(pollTimer)
 })
 
-async function controlQuick(action: 'start_queue' | 'stop_queue') {
-  if (!scriptId.value) {
-    report(new Error(t('probeMissingScript')))
-    return
-  }
-  const confirmed = await panel.confirm({
-    message: t(action === 'start_queue' ? 'controlStartConfirm' : 'controlStopConfirm'),
-    danger: action === 'stop_queue',
-  })
-  if (!confirmed.confirmed) return
-  quickBusy.value = true
-  try {
-    const result = await panel.request<{ ok: boolean; message?: string; detail?: string; quick?: QuickStatus }>(
-      'POST',
-      '/control',
-      { action, scriptId: scriptId.value }
-    )
-    if (!result.ok || !result.data || result.data.ok !== true) {
-      throw new Error(result.data?.message || result.data?.detail || t('controlFailed'))
-    }
-    if (result.data.quick && probe.value?.ok) {
-      probe.value = { ...probe.value, quick: result.data.quick }
-    }
-    panel.notify('success', t(action === 'start_queue' ? 'controlStarted' : 'controlStopping'))
-    await refreshProbe(true)
-  } catch (cause) {
-    report(cause)
-  } finally {
-    quickBusy.value = false
-  }
-}
+const customProjects = computed(() =>
+  (probe.value?.projects ?? [])
+    .filter(project => project.custom === true)
+    .map(project => project.name)
+)
 
 </script>
 
@@ -258,6 +200,7 @@ async function controlQuick(action: 'start_queue' | 'stop_queue') {
             </a-button>
           </div>
           <span class="okm-control-hint">{{ t('probeScopeHint') }}</span>
+          <span v-if="probe?.ok && externalHint" class="okm-control-hint" role="status">{{ externalHint }}</span>
         </SectionCard>
 
         <ProjectModules
@@ -266,6 +209,8 @@ async function controlQuick(action: 'start_queue' | 'stop_queue') {
           :modules="probe.modules ?? []"
           :disabled="disabled || Boolean(probe.running)"
           :running="Boolean(probe.running)"
+          :expected-root="probe.root ?? ''"
+          :custom-projects="customProjects"
           @changed="refreshProbe(true)"
         />
 
@@ -293,7 +238,6 @@ async function controlQuick(action: 'start_queue' | 'stop_queue') {
       </a-form>
     </a-spin>
 
-    <ScriptHooksBlock :panel="panel" />
     <NotifyBlock :panel="panel" />
   </div>
 </template>

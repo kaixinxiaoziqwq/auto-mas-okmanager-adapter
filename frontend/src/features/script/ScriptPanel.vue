@@ -7,7 +7,7 @@ import {
   ThunderboltOutlined,
 } from '@ant-design/icons-vue'
 import { FieldLabelWithHint, PathPickerField, SectionCard } from '@auto-mas/ui'
-import { usePanel, type PluginPanelContext } from '@auto-mas/host'
+import { usePanel, type PluginPanelContext, type PluginPanelValue } from '@auto-mas/host'
 import { createOperationFeedback } from '../../shared/operationFeedback'
 import { translatePanelLabel } from '../../shared/panelLabels'
 import type { ProjectModule } from '../../shared/projectTypes'
@@ -18,17 +18,7 @@ interface ProbeProject {
   name: string
   installed: boolean
   queued: boolean
-}
-
-interface QuickStatus {
-  running: boolean
-  state: string
-  run_id?: string
-  started_at?: string
-  finished_at?: string | null
-  outcome?: string | null
-  message?: string
-  log_tail?: string[]
+  custom?: boolean
 }
 
 interface ChildSessionGuard {
@@ -48,7 +38,6 @@ interface ProbeResult {
   projects?: ProbeProject[]
   modules?: ProjectModule[]
   child_session?: ChildSessionGuard
-  quick?: QuickStatus
 }
 
 const props = defineProps<{ panel: PluginPanelContext }>()
@@ -56,8 +45,9 @@ const panel = usePanel(props.panel)
 const t = (key: string, params?: Record<string, string | number>) =>
   translatePanelLabel(panel, key, params)
 const feedback = createOperationFeedback(panel.notify)
-const { working, error, run, report } = feedback
-const disabled = computed(() => panel.locked.value || panel.busy.value || working.value)
+const { error, run } = feedback
+// 保存中的单次操作由宿主 useSaveQueue 和字段自身的反馈队列协调；不再用全页布尔锁吞掉紧接着的其他点击。
+const disabled = computed(() => panel.locked.value || panel.busy.value)
 const config = panel.values as unknown as { value: Record<string, any> }
 const isSetup = computed(() => panel.target.kind === 'setup')
 const fieldError = (group: string, field: string) => panel.fieldErrors.value[`${group}.${field}`]
@@ -65,12 +55,17 @@ const runFields = computed<Record<string, any>>(
   () => (config.value.Run ?? config.value.run ?? {}) as Record<string, any>
 )
 const name = ref('')
-const scriptId = computed(() => String(panel.target.scriptId ?? ''))
 const locale = computed(() => String(panel.locale.value || 'zh-CN'))
 const rootPath = computed(() => String(runFields.value.ok_manager_dir ?? ''))
 const exeName = computed(() => String(runFields.value.exe_name ?? 'ScriptManager.App.exe'))
-const timeoutMinutes = ref(240)
-const pollSeconds = ref(2)
+const timeoutMinutes = ref<number | null>(240)
+const pollSeconds = ref<number | null>(2)
+
+function numericInput(value: unknown, fallback: number): number {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return fallback
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : fallback
+}
 
 const probe = ref<ProbeResult | null>(null)
 const probing = ref(false)
@@ -87,13 +82,13 @@ watch(
 watch(
   runFields,
   fields => {
-    timeoutMinutes.value = Number(fields.run_timeout_minutes ?? 240)
-    pollSeconds.value = Number(fields.poll_interval_seconds ?? 2)
+    timeoutMinutes.value = numericInput(fields.run_timeout_minutes, 240)
+    pollSeconds.value = numericInput(fields.poll_interval_seconds, 2)
   },
   { immediate: true, deep: true }
 )
 
-async function saveField(group: string, field: string, value: unknown) {
+async function saveField(group: string, field: string, value: PluginPanelValue) {
   const result = await panel.saveConfig([{ group, field, value }], isSetup.value ? 'draft' : 'commit')
   if (!result.ok) throw new Error(result.message || t('saveFailed'))
 }
@@ -114,20 +109,29 @@ function selectRootPath() {
 }
 
 function commitTimeout() {
-  const value = Number(timeoutMinutes.value)
-  if (!Number.isFinite(value)) return
-  const rounded = Math.min(1440, Math.max(1, Math.round(value)))
+  const raw: unknown = timeoutMinutes.value
+  // 清空 Ant Design 数字框会得到 null；不能走 Number(null) === 0 被静默钳制保存。
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean' || !Number.isFinite(Number(raw))) {
+    timeoutMinutes.value = numericInput(runFields.value.run_timeout_minutes, 240)
+    panel.notify('error', t('timeoutInvalid'))
+    return
+  }
+  const rounded = Math.min(1440, Math.max(1, Math.round(Number(raw))))
   timeoutMinutes.value = rounded
-  if (rounded === Number(runFields.value.run_timeout_minutes ?? 240)) return
+  if (rounded === numericInput(runFields.value.run_timeout_minutes, 240)) return
   void run(() => saveField('Run', 'run_timeout_minutes', rounded))
 }
 
 function commitPoll() {
-  const value = Number(pollSeconds.value)
-  if (!Number.isFinite(value)) return
-  const clamped = Math.min(30, Math.max(0.5, Math.round(value * 10) / 10))
+  const raw: unknown = pollSeconds.value
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean' || !Number.isFinite(Number(raw))) {
+    pollSeconds.value = numericInput(runFields.value.poll_interval_seconds, 2)
+    panel.notify('error', t('pollInvalid'))
+    return
+  }
+  const clamped = Math.min(30, Math.max(0.5, Math.round(Number(raw) * 10) / 10))
   pollSeconds.value = clamped
-  if (clamped === Number(runFields.value.poll_interval_seconds ?? 2)) return
+  if (clamped === numericInput(runFields.value.poll_interval_seconds, 2)) return
   void run(() => saveField('Run', 'poll_interval_seconds', clamped))
 }
 
@@ -189,75 +193,29 @@ const probeDetail = computed(() => {
   if (!current?.ok) return ''
   return `${t('resolvedDir')}${current.root ?? rootPath.value}`
 })
-const quick = computed<QuickStatus | null>(() => (probe.value?.ok ? probe.value.quick ?? null : null))
-const quickRunning = computed(() => Boolean(quick.value?.running))
-const quickBusy = ref(false)
-const quickMessage = computed(() => {
-  const current = quick.value
-  if (!current || current.state === 'idle') return ''
-  return current.message || t(current.running ? 'quickRunning' : 'quickIdle')
-})
-const quickAlertType = computed<'info' | 'success' | 'warning' | 'error'>(() => {
-  const current = quick.value
-  if (!current) return 'info'
-  if (current.running) return 'info'
-  if (current.state === 'succeeded') return 'success'
-  if (current.state === 'cancelled') return 'warning'
-  return 'error'
-})
-const quickDescription = computed(() => {
-  const current = quick.value
-  if (!current || current.state === 'idle') return ''
-  const parts: string[] = []
-  if (current.run_id) parts.push(t('quickRunId', { id: current.run_id }))
-  if (current.started_at) parts.push(t('quickStartedAt', { time: current.started_at }))
-  return parts.join(' · ')
-})
+// 不论是 MAS 任务运行（含托盘/子会话）还是外部打开 OK 管家，只要后端 running=true 就低频轮询；
+// 退出后自动刷新解锁，无需用户手动反复点「重新检测」。当前面板不再暴露快捷开始/停止队列按钮。
+const externalRunning = computed(() => Boolean(probe.value?.ok && probe.value.running))
+const externalHint = computed(() => (externalRunning.value ? t('runningPollHint') : ''))
 let pollTimer: number | undefined
 function syncPolling() {
-  if (quickRunning.value) {
-    if (!pollTimer) pollTimer = window.setInterval(() => void refreshProbe(true), 1500)
+  if (externalRunning.value) {
+    if (!pollTimer) pollTimer = window.setInterval(() => void refreshProbe(true), 3000)
   } else if (pollTimer) {
     window.clearInterval(pollTimer)
     pollTimer = undefined
   }
 }
-watch(quickRunning, syncPolling)
+watch(externalRunning, syncPolling, { immediate: true })
 onBeforeUnmount(() => {
   if (pollTimer) window.clearInterval(pollTimer)
 })
 
-async function controlQuick(action: 'start_queue' | 'stop_queue') {
-  if (!scriptId.value) {
-    report(new Error(t('probeMissingScript')))
-    return
-  }
-  const confirmed = await panel.confirm({
-    message: t(action === 'start_queue' ? 'controlStartConfirm' : 'controlStopConfirm'),
-    danger: action === 'stop_queue',
-  })
-  if (!confirmed.confirmed) return
-  quickBusy.value = true
-  try {
-    const result = await panel.request<{ ok: boolean; message?: string; detail?: string; quick?: QuickStatus }>(
-      'POST',
-      '/control',
-      { action, scriptId: scriptId.value }
-    )
-    if (!result.ok || !result.data || result.data.ok !== true) {
-      throw new Error(result.data?.message || result.data?.detail || t('controlFailed'))
-    }
-    if (result.data.quick && probe.value?.ok) {
-      probe.value = { ...probe.value, quick: result.data.quick }
-    }
-    panel.notify('success', t(action === 'start_queue' ? 'controlStarted' : 'controlStopping'))
-    await refreshProbe(true)
-  } catch (cause) {
-    report(cause)
-  } finally {
-    quickBusy.value = false
-  }
-}
+const customProjects = computed(() =>
+  (probe.value?.projects ?? [])
+    .filter(project => project.custom === true)
+    .map(project => project.name)
+)
 
 </script>
 
@@ -349,15 +307,24 @@ async function controlQuick(action: 'start_queue' | 'stop_queue') {
         </a-button>
       </div>
       <span class="okm-control-hint">{{ t('probeScopeHint') }}</span>
+      <span v-if="probe?.ok && externalHint" class="okm-control-hint" role="status">{{ externalHint }}</span>
     </SectionCard>
 
     <ProjectModules
-      v-if="probe?.ok"
+      v-if="probe?.ok && !isSetup"
       :panel="panel"
       :modules="probe.modules ?? []"
       :disabled="disabled || Boolean(probe.running)"
       :running="Boolean(probe.running)"
+      :expected-root="probe.root ?? ''"
+      :custom-projects="customProjects"
       @changed="refreshProbe(true)"
+    />
+    <a-alert
+      v-else-if="probe?.ok && isSetup"
+      type="info"
+      show-icon
+      :message="t('setupDraftReadonly')"
     />
 
     <SectionCard :title="t('runSettings')" :icon="ThunderboltOutlined">

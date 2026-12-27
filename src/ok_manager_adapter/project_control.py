@@ -6,6 +6,7 @@ import ast
 import json
 import os
 import re
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +74,15 @@ def supports_instances(manifest: dict[str, Any]) -> bool:
 
     arguments = str(manifest.get("queueArguments") or "")
     return any(item.lower() == "--autostart" for item in arguments.split())
+
+
+def project_supports_emulator(root: Path, project_id: str) -> bool:
+    """该项目是否声明模拟器实例目标；清单不存在/无法读取时由后续写操作报明确错误。"""
+
+    try:
+        return bool(_manifest(root, project_id).get("supportsEmulator", False))
+    except ProjectControlError:
+        return False
 
 
 def _load_json_config(path: Path) -> Any | None:
@@ -1015,7 +1025,8 @@ def _write_state_atomic(root: Path, state: dict[str, Any]) -> None:
     # 任何由插件发起的 state.json 写回都带上子会话死设定，避免被手动取消后继续沿用。
     ensure_child_session_blocked_tasks(state)
     target = root / "state.json"
-    temporary = root / "state.json.mas.tmp"
+    # 每次写入使用独立临时文件；即使多个 MAS 实例/游离协作方同时写，也不会互相截断同一个临时文件。
+    temporary = root / f".state.json.mas.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     backup = root / "state.json.mas.bak"
     try:
         backup.write_bytes(target.read_bytes())

@@ -15,12 +15,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-OUTCOMES = ("succeeded", "partial_failed", "failed", "cancelled")
+OUTCOMES = ("succeeded", "partial_failed", "failed", "cancelled", "skipped")
 _OUTCOME_LABELS = {
     "succeeded": "成功",
     "partial_failed": "部分失败",
     "failed": "失败",
     "cancelled": "被取消",
+    "skipped": "跳过",
 }
 
 
@@ -74,9 +75,13 @@ def _normalize_outcome(value: Any) -> str:
         return "unknown"
     if isinstance(value, (int, float)):
         # RunHistoryOutcome 的默认 System.Text.Json 枚举顺序推断；若上游显式写字符串则走下面分支。
-        return {0: "succeeded", 1: "partial_failed", 2: "failed", 3: "cancelled"}.get(
-            int(value), "unknown"
-        )
+        return {
+            0: "succeeded",
+            1: "partial_failed",
+            2: "failed",
+            3: "cancelled",
+            4: "skipped",
+        }.get(int(value), "unknown")
     text = str(value).strip().lower().replace("-", "_").replace(" ", "_")
     compact = text.replace("_", "")
     aliases = {
@@ -94,6 +99,9 @@ def _normalize_outcome(value: Any) -> str:
         "canceled": "cancelled",
         "cancelledbyuser": "cancelled",
         "canceledbyuser": "cancelled",
+        "skipped": "skipped",
+        "skip": "skipped",
+        "skippedbyuser": "skipped",
     }
     return aliases.get(compact, aliases.get(text, "unknown"))
 
@@ -213,6 +221,9 @@ def read_history(path: Path) -> HistorySnapshot:
         raw_text = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         return HistorySnapshot(entries=(), ids=frozenset())
+    except UnicodeDecodeError as error:
+        # 半写入的多字节中文可能只写出前几个字节；视作暂时不完整的历史，让 runner 继续重试。
+        raise HistoryFormatError(f"{path} 含有写到一半的 UTF-8 字符（可能正在写入）：{error}") from error
     except OSError as error:
         raise HistoryFormatError(f"无法读取 {path}：{error}") from error
     if not raw_text.strip():
@@ -234,17 +245,19 @@ def find_new_queue_entry(
     """寻找启动之后新增、属于本轮整条队列的记录。"""
 
     lower = launch_time.astimezone(timezone.utc) - timedelta(seconds=tolerance_seconds)
+    # 缺少或无法解析 StartedAt 的新条目没有本轮关联证据，不能单凭空时间或合并进文件的旧记录判成功；继续等待。
     candidates = [
         entry
         for entry in after.entries
         if entry.entry_id not in before.ids
         and entry.is_queue_run
-        and (entry.started_at is None or entry.started_at >= lower)
+        and entry.started_at is not None
+        and entry.started_at >= lower
     ]
     if not candidates:
         return None
-    # 新产生的条目理论上唯一；若历史文件被手工合并，取最早的 StartedAt，缺乏时间则取文件顺序最早。
-    candidates.sort(key=lambda entry: (entry.started_at is None, entry.started_at or datetime.max.replace(tzinfo=timezone.utc)))
+    # 新产生的条目理论上唯一；若历史文件被手工合并多条，取最早开始的本轮候选。
+    candidates.sort(key=lambda entry: entry.started_at or datetime.max.replace(tzinfo=timezone.utc))
     return candidates[0]
 
 
